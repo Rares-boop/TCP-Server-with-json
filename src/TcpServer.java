@@ -1,23 +1,18 @@
-import chat.GroupChat;
-import chat.GroupMember;
-import chat.Message;
-import chat.User;
+import chat.*;
+import com.google.gson.Gson;
 
-import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
-import java.net.PasswordAuthentication;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
-import java.util.Random;
 
 public class TcpServer {
+    public static final List<ClientHandler> clients = new ArrayList<>();
+    public static final Gson gson = new Gson();
+
     public static void main(String[] args){
         System.out.println("DA");
         new Thread(TcpServer::tcpServer).start();
@@ -27,571 +22,336 @@ public class TcpServer {
         try(ServerSocket serverSocket = new ServerSocket(15555)){
             while (true){
                 Socket clientSocket = serverSocket.accept();
-                new Thread(()->handleConnectionSetup(clientSocket)).start();
+                System.out.println("Client conectat: " + clientSocket.getInetAddress());
+
+                ClientHandler handler = new ClientHandler(clientSocket);
+                new Thread(handler).start();
             }
         } catch (IOException e) {
-            System.out.println("TCP SERVER ERROR PORT 15555 MIGHT BE IN USE ");
-            //throw new RuntimeException(e);
+//            throw new RuntimeException(e);
+            System.out.println("EROARE PORT 15555: " + e.getMessage());
         }
     }
 
-    public static void handleConnectionSetup(Socket clientSocket){
-        ObjectOutputStream out = null;
-        ObjectInputStream in = null;
-        try{
-            out = new ObjectOutputStream(clientSocket.getOutputStream());
-            in = new ObjectInputStream(clientSocket.getInputStream());
+    static class ClientHandler implements Runnable{
+        private Socket socket;
+        private ObjectOutputStream out;
+        private ObjectInputStream in;
 
-            String request = (String)in.readObject();
+        private User currentUser = null;
+        private int currentChatId = -1;
+        private boolean isRunning = true;
 
-            if(request.equalsIgnoreCase("GET_LOGIN")){
-                ObjectOutputStream finalOut = out;
-                ObjectInputStream finalIn = in;
-                handleLogin(clientSocket, finalOut, finalIn);
-            }
-            else if(request.equalsIgnoreCase("GET_REGISTER")){
-                ObjectOutputStream finalOut1 = out;
-                ObjectInputStream finalIn1 = in;
-                handleRegister(clientSocket, finalOut1, finalIn1);
-            }
-            else{
-                clientSocket.close();
-            }
-
-        } catch (Exception e) {
-            System.out.println("Connection setup failed: " + e.getMessage());
-            try { clientSocket.close(); } catch (IOException ex) {}
-        }
-    }
-
-    public static void handleClient(ClientHandler handler, GroupChat currentChat,
-                                    List<GroupMember> currentMembers){
-
-        System.out.println("--ENTERING HANDLE CLIENT--");
-        currentMembers.stream().forEach(System.out::println);
-
-        System.out.println("GROUP CHAT "+currentChat.toString());
-
-        List<Message> chatMessages = Database.selectMessagesByGroup(currentChat.getId());
-
-        System.out.println("GROUP MESSAGES ");
-        chatMessages.stream().forEach(System.out::println);
-
-        Socket socket = handler.socket;
-        ObjectOutputStream out = handler.out;
-        ObjectInputStream in = handler.in;
-        try{
-            System.out.println("Clint conectat " + handler.id);
-
-            GroupMember friend = currentMembers.stream().filter(member ->
-                    Integer.compare(member.getUserId(), handler.id) != 0).findFirst().orElse(null);
-
-            System.out.println("GROUP MEMBER FRIEND " + friend);
-
-            int friendId;
-            if (friend != null) {
-                friendId = friend.getUserId();
-            } else {
-                friendId = 0;
-            }
-
-            System.out.println("FRIEND ID " + friendId);
-
-            System.out.println("--WAITING FOR REQUEST--");
-            Object request = in.readObject();
-            System.out.println("REQUEST "+request);
-            Object response;
-
-            if (((String) request).equalsIgnoreCase("GET_MESSAGES")) {
-                out.writeObject(chatMessages);
-                out.flush();
-            }
-
-            System.out.println("--WAITING FOR RESPONSE--");
-
-            while (true) {
-                Object msg;
-
-                msg = in.readObject();
-                if(msg instanceof byte[]) {
-                    System.out.println("Received from client " + handler.id + ": " +
-                            HexFormat.of().formatHex((byte[]) msg));
-
-                    byte[] content = (byte[]) msg;
-                    long timestamp = System.currentTimeMillis();
-
-                    int insertedMessageId = Database.insertMessageReturningId(content, timestamp,
-                            handler.id, currentChat.getId());
-
-                    Message fullMessageSent = new Message(insertedMessageId, content, timestamp,
-                            handler.id, currentChat.getId());
-
-                    synchronized (clients) {
-                        for (var c : clients) {
-                            if (c.user.getId() == friendId) {
-                                System.out.println("SENDING TO CLIENT " + c.user.getId());
-
-                                c.out.writeObject(fullMessageSent);
-                                c.out.flush();
-                            }
-                            else if(c.user.getId() == handler.id){
-                                System.out.println("LOOPBACK MESSAGE TO CLIENT "+c.user.getId());
-
-                                c.out.writeObject(fullMessageSent);
-                                c.out.flush();
-                            }
-                        }
-                    }
-                }
-                else if(msg instanceof String){
-                    String command = (String)msg;
-
-                    System.out.println("COMMAND "+command);
-
-                    if(command.equalsIgnoreCase("PAUSE_CONVERSATION")) {
-                        System.out.println("Client " + handler.id + " paused receiving.");
-
-                        handler.out.writeObject("STOPPED_LISTENING");
-                        handler.out.flush();
-
-                        System.out.println("SERVER STOPPED LISTENING FOR MESSAGES ");
-
-                        return;
-                    } else if (command.startsWith("CMD_EDIT")) {
-                        System.out.println("CMD_EDIT ENTER ");
-                        int messageId = Integer.parseInt(command.split(",")[1]);
-                        System.out.println("MESSAGE TO BE EDITED "+messageId);
-
-                        Object newByteContent = in.readObject();
-
-                        if(newByteContent instanceof byte[]){
-                            boolean updated = Database.updateMessageById(messageId, (byte[])newByteContent);
-
-                            if(updated) {
-                                String broadcast = "BCST_EDIT," + messageId;
-                                synchronized (clients) {
-                                    for (var c : clients) {
-                                        if (c.user.getId() == friendId || c.user.getId() == handler.id) {
-                                            try {
-                                                c.out.writeObject(broadcast);
-                                                c.out.flush();
-
-                                                c.out.writeObject(newByteContent);
-                                                c.out.flush();
-                                            } catch (Exception e) {
-//                                            throw new RuntimeException(e);
-                                                System.out.println("EXCEPTION EDIT MESSAGES ");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            else{
-                                System.out.println("DATABASE EDIT ERROR ");
-                            }
-                        }
-                    }
-                    else if(command.startsWith("CMD_DELETE")){
-                        System.out.println("CMD_DELETE ENTER ");
-                        int messageId = Integer.parseInt(command.split(",")[1]);
-                        System.out.println("MESSAGE ID TO BE DELETED "+messageId);
-
-                        boolean deleted = Database.deleteMessageById(messageId);
-
-                        if(deleted){
-                            String broadcast = "BCST_DELETE,"+messageId;
-                            System.out.println(broadcast);
-                            synchronized (clients){
-                                for(var c :clients){
-                                    if(c.user.getId() == friendId || c.user.getId() == handler.id){
-                                        try{
-                                            c.out.writeObject(broadcast);
-                                            c.out.flush();
-                                        } catch (IOException e) {
-//                                            throw new RuntimeException(e);
-                                            System.out.println("EXCEPTION DELETE MESSAGES ");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        else{
-                            System.out.println("DATABASE DELETE ERROR ");
-                        }
-                    }
-                }
-            }
-        } catch (IOException | ClassNotFoundException e) {
-            System.out.println("Client disconnected or reset connection: " + handler.user.getUsername());
-            synchronized (clients){
-                clients.remove(handler);
+        public ClientHandler(Socket socket) {
+            this.socket = socket;
+            try{
+                this.out = new ObjectOutputStream(socket.getOutputStream());
+                this.in = new ObjectInputStream(socket.getInputStream());
+            } catch (IOException e) {
+//                throw new RuntimeException(e);
+                e.printStackTrace();
             }
         }
-    }
 
-    public static void handleConversations(ClientHandler handler){
-        List<GroupChat> currentUserGroupChats = Database.selectGroupChatsByUserId(handler.id);
+        @Override
+        public void run() {
+            try {
+                while (isRunning) {
+                    String jsonRequest = (String) in.readObject();
 
-        System.out.println("--ENTERING HANDLE CONVERSATIONS--");
+                    NetworkPacket packet = NetworkPacket.fromJson(jsonRequest);
+                    System.out.println("PACHET PRIMIT "+packet.toJson());
 
-        Socket socket = handler.socket;
-        ObjectOutputStream out = handler.out;
-        ObjectInputStream in = handler.in;
-        try{
-            Object request;
-            request = in.readObject();
+                    switch (packet.getType()) {
 
-            System.out.println("READING FROM CLIENT "+handler.id);
-
-            if(request instanceof String && ((String) request).equalsIgnoreCase
-                    ("GET_CONVERSATIONS")){
-                out.writeObject(currentUserGroupChats);
-                out.flush();
-
-                System.out.println("SENDING LIST GROUP CHAT "+currentUserGroupChats.size());
-            }
-
-            while (true) {
-
-                request = in.readObject();
-                System.out.println("SERVER RECEIVED: " + request);
-                if (((String) request).split(",")[0].equalsIgnoreCase("GET_CONVERSATION")) {
-                    System.out.println("----REQUEST CONVERSATION----");
-                    System.out.println("WAITING for GET_CONVERSATION from client " + handler.id);
-
-                    int groupId = Integer.parseInt(((String) request).split(",")[1]);
-
-                    GroupChat currentGroupChat = currentUserGroupChats.stream().filter(groupChat ->
-                            groupChat.getId() == groupId).findFirst().orElse(null);
-
-                    System.out.println("USER GROUP CHAT " + currentGroupChat.toString());
-
-                    if (currentGroupChat == null) {
-                        out.writeObject("NOT_FOUND,404");
-                        out.flush();
-
-                        System.out.println("ENTER GROUP NOT FOUND ");
-                    } else {
-                        List<GroupMember> currentChatGroupMembers = Database.selectGroupMembersByChatId(groupId);
-
-                        GroupMember userMember = currentChatGroupMembers.stream().filter(groupMember ->
-                                groupMember.getUserId() == handler.id).findFirst().orElse(null);
-
-                        System.out.println("ENTER GROUP FOUND ");
-
-                        if (userMember == null) {
-                            out.writeObject("GROUP_NOT_ALLOWED,201");
-                            out.flush();
-
-                            System.out.println("ENTER GROUP NOT ALLOWED ");
-                        } else {
-                            out.writeObject("OK,200");
-                            out.flush();
-
-                            System.out.println("ENTERING OK LOGIC ");
-
-                            /*new Thread(() -> handleClient(handler, currentGroupChat, currentChatGroupMembers))
-                                    .start();*/
-                            //break;
-
-                            handleClient(handler, currentGroupChat, currentChatGroupMembers);
-                            currentUserGroupChats = Database.selectGroupChatsByUserId(handler.id);
-
-                            System.out.println("--RETURN FROM HANDLE CONVERSATION--");
-
-                            request = in.readObject();
-                            if(request instanceof String && ((String) request).equalsIgnoreCase
-                                    ("GET_CONVERSATIONS")){
-                                out.writeObject(currentUserGroupChats);
-                                out.flush();
-
-                                System.out.println("SENDING LIST GROUP CHAT "+currentUserGroupChats.size());
-                            }
-                            System.out.println("FIRST REQUEST "+(String)request);
-                        }
-                    }
-                } else if (((String) request).equalsIgnoreCase("ADD_CONVERSATION")) {
-                    System.out.println("--ADD CONVERSATION LOGIC--");
-                    List<String> users = Database.selectUsersAddConversation();
-                    System.out.println("HANDLER ID " + handler.id);
-                    users = users.stream().filter(user -> {
-                        int uid = Integer.parseInt(user.split(",")[0]);
-                        return uid != handler.id && uid != -1;
-                    }).toList();
-
-                    System.out.println("USERS ");
-                    users.stream().forEach(System.out::println);
-
-                    out.writeObject(users);
-                    out.flush();
-
-                    String newGroupChat = (String) in.readObject();
-
-                    if (newGroupChat.equalsIgnoreCase("RST")) {
-                        continue;
-                    }
-
-                    System.out.println("CLIENT NEW GROUP CHAT REQUEST " + newGroupChat);
-
-                    int newGroupChatUserId = Integer.parseInt(newGroupChat.split(",")[0]);
-                    String newGroupChatName = newGroupChat.split(",")[1];
-
-                    //validare group
-                    System.out.println("VALIDARE ");
-
-                    List<GroupMember> myGroups = Database.selectGroupMembersByUserId(handler.id);
-                    List<GroupMember> otherGroups = Database.selectGroupMembersByUserId(newGroupChatUserId);
-
-                    List<Integer> commonGroupIds = myGroups.stream()
-                            .map(GroupMember::getGroupId)
-                            .filter(groupId -> otherGroups.stream()
-                                    .anyMatch(gm -> gm.getGroupId() == groupId))
-                            .toList();
-                    ;
-
-                    if (!commonGroupIds.isEmpty()) {
-                        System.out.println("GROUP ALREADY EXISTING ");
-
-                        out.writeObject("GROUP_EXISTS,201");
-                        out.flush();
-
-                    } else {
-                        Database.insertGroupChat(newGroupChatName);
-
-                        GroupChat newGroupChatDatabase = Database.selectGroupChatByName(newGroupChatName);
-
-                        if (newGroupChatDatabase != null) {
-                            int id = newGroupChatDatabase.getId();
-
-                            Database.insertGroupMember(id, handler.id);
-                            Database.insertGroupMember(id, newGroupChatUserId);
-                        }
-
-                        //revalidare currentUserGroupChats
-                        currentUserGroupChats = Database.selectGroupChatsByUserId(handler.id);
-
-                        out.writeObject(newGroupChatDatabase);
-                        out.flush();
-                    }
-                } else if (((String) request).equalsIgnoreCase("LOGOUT")) {
-                    System.out.println("Client logged out: " + handler.id);
-                    synchronized (clients) {
-                        clients.remove(handler);
-                    }
-
-                    try {
-                        socket.close();
-                    } catch (IOException ignored) {
-                    }
-                } else if (((String) request).split(",")[0].equalsIgnoreCase("DELETE")) {
-                    int chatId = Integer.parseInt(((String) request).split(",")[1]);
-                    boolean result = Database.deleteGroupChatTransactional(chatId);
-                    if (result) {
-                        out.writeObject("OK");
-                        out.flush();
-                    } else {
-                        out.writeObject("NOT_EXECUTED");
-                        out.flush();
-                    }
-                } else if (((String) request).split(",")[0].equalsIgnoreCase("UPDATE")) {
-                    int chatId = Integer.parseInt(((String) request).split(",")[1]);
-                    String newName = ((String) request).split(",")[2];
-
-                    boolean result = Database.updateGroupChatName(chatId, newName);
-                    if (result) {
-                        out.writeObject("OK");
-                        out.flush();
-                    } else {
-                        out.writeObject("NOT_FOUND");
-                        out.flush();
-                    }
-                }
-            }
-        } catch (IOException e) {
-            //throw new RuntimeException(e);
-            synchronized (clients) {
-                clients.remove(handler);
-            }
-            System.out.println("Client disconnected cleanly: " + handler.user.getUsername());
-        } catch (ClassNotFoundException e) {
-            //throw new RuntimeException(e);
-            System.out.println("CLASS NOT FOUND IN HANDLE CONVERSATIONS ");
-            synchronized (clients){
-                clients.remove(handler);
-            }
-        }
-    }
-
-    public static void handleLogin(Socket socket, ObjectOutputStream out,
-                                   ObjectInputStream in){
-        try{
-            System.out.println("CLIENT TRYING TO CONNECT "+socket.getInetAddress());
-
-            while (true) {
-                String loginCredentials = (String) in.readObject();
-                String usernameCheck = loginCredentials.split(",")[0];
-                String password = loginCredentials.split(",")[1];
-                String response = "Login credentials invalid";
-
-                System.out.println("Username check "+usernameCheck);
-                System.out.println("Password "+password);
-
-                User user = Database.selectUserByUsername(usernameCheck);
-                if(user!=null) {
-                    System.out.println("User " + user.getUsername());
-                    System.out.println("Passord hash " + user.getPasswordHash());
-                    System.out.println("Extern password hash " + PasswordUtils.hashPassword(password, user.getSalt()));
-                }
-
-                if (user == null) {
-                    out.writeObject(response);
-                    out.flush();
-                } else {
-                    if (usernameCheck.equals(user.getUsername())) {
-                        if (PasswordUtils.verifyPassword(password, user.getSalt(), user.getPasswordHash())) {
-                            ClientHandler existing = clients.stream().filter(entry->entry.user.getUsername().equals(usernameCheck))
-                                    .findFirst().orElse(null);
-
-                            if(existing!=null){
-                                response = "User already logged ";
-                                out.writeObject(response);
-                                out.flush();
-                                return;
-                            }
-
-                            //trimitere informatii user
-                            out.writeObject(user);
-                            out.flush();
-
-                            //adaugare in client handler
-                            ClientHandler handler = new ClientHandler(user, out, in, socket, user.getId());
-                            synchronized (clients) {
-                                clients.add(handler);
-                            }
-
-                             boolean ok = Database.insertUserLog(handler.id, "LOGGED_IN", System.currentTimeMillis(),
-                                    handler.socket.getInetAddress().getHostAddress());
-
-                             if(ok){
-                                 System.out.println("LOG INSERTED ");
-                             }
-                             else{
-                                 System.out.println("LOG FAILED ");
-                             }
-
-                            handleConversations(handler);
+                        case LOGIN_REQUEST:
+                            handleLogin(packet);
                             break;
 
-                        } else {
-                            out.writeObject(response);
-                            out.flush();
+                        case REGISTER_REQUEST:
+                            handleRegister(packet);
+                            break;
 
-                            boolean ok = Database.insertUserLog(-1 , "LOGIN_FAILED", System.currentTimeMillis(),
-                                    socket.getInetAddress().getHostAddress());
+                        case GET_CHATS_REQUEST:
+                            handleGetChats();
+                            break;
 
-                            if(ok){
-                                System.out.println("LOG INSERTED ");
-                            }
-                            else{
-                                System.out.println("LOG FAILED ");
-                            }
-                        }
-                    } else {
-                        out.writeObject(response);
-                        out.flush();
+                        case GET_USERS_REQUEST:
+                            handleGetUsersForAdd();
+                            break;
 
-                        boolean ok = Database.insertUserLog(-1 , "LOGIN_FAILED", System.currentTimeMillis(),
-                                socket.getInetAddress().getHostAddress());
+                        case CREATE_CHAT_REQUEST:
+                            handleCreateChat(packet);
+                            break;
 
-                        if(ok){
-                            System.out.println("LOG INSERTED ");
-                        }
-                        else{
-                            System.out.println("LOG FAILED ");
+                        case DELETE_CHAT_REQUEST:
+                            handleDeleteChat(packet);
+                            break;
+
+                        case RENAME_CHAT_REQUEST:
+                            handleRenameChat(packet);
+                            break;
+
+                        case ENTER_CHAT_REQUEST:
+                            handleEnterChat(packet);
+                            break;
+
+                        case EXIT_CHAT_REQUEST:
+                            this.currentChatId = -1;
+                            sendPacket(PacketType.EXIT_CHAT_RESPONSE, "BYE");
+                            System.out.println("User " + currentUser.getUsername() + " a iesit in meniu.");
+                            break;
+
+                        case SEND_MESSAGE:
+                            handleSendMessage(packet);
+                            break;
+
+                        case EDIT_MESSAGE_REQUEST:
+                            handleEditMessage(packet);
+                            break;
+
+                        case DELETE_MESSAGE_REQUEST:
+                            handleDeleteMessage(packet);
+                            break;
+
+                        case LOGOUT:
+                            disconnect();
+                            break;
+
+                        default:
+                            System.out.println("Tip pachet necunoscut: " + packet.getType());
+                    }
+                }
+            } catch (Exception e) {
+                System.out.println("Client deconectat sau eroare: " + e.getMessage());
+                disconnect();
+            }
+        }
+
+        private void handleLogin(NetworkPacket packet) throws IOException {
+            ChatDtos.AuthDto dto = gson.fromJson(packet.getPayload(), ChatDtos.AuthDto.class);
+
+            User user = Database.selectUserByUsername(dto.username);
+
+            if (user != null && PasswordUtils.verifyPassword(dto.password, user.getSalt(), user.getPasswordHash())) {
+
+                synchronized (clients) {
+                    for (ClientHandler c : clients) {
+                        if (c.currentUser != null && c.currentUser.getId() == user.getId()) {
+                            sendPacket(PacketType.LOGIN_RESPONSE, "User already logged in");
+                            Database.insertUserLog(user.getId(), "LOGIN_FAILED_DOUBLE", System.currentTimeMillis(), socket.getInetAddress().getHostAddress());
+                            return;
                         }
                     }
                 }
+
+                this.currentUser = user;
+                synchronized (clients) {
+                    clients.add(this);
+                }
+
+                Database.insertUserLog(user.getId(), "LOGGED_IN", System.currentTimeMillis(), socket.getInetAddress().getHostAddress());
+                sendPacket(PacketType.LOGIN_RESPONSE, user);
+
+            } else {
+                sendPacket(PacketType.LOGIN_RESPONSE, "Login failed");
+                Database.insertUserLog(-1, "LOGIN_FAILED", System.currentTimeMillis(), socket.getInetAddress().getHostAddress());
+            }
+        }
+
+        private void handleRegister(NetworkPacket packet) throws IOException {
+            ChatDtos.AuthDto dto = gson.fromJson(packet.getPayload(), ChatDtos.AuthDto.class);
+
+            User existing = Database.selectUserByUsername(dto.username);
+            if (existing != null) {
+                sendPacket(PacketType.REGISTER_RESPONSE, "Username already in use");
+                return;
             }
 
-        } catch (IOException | ClassNotFoundException e) {
-            System.out.println("Client disconnected or reset connection: guest user");
+            String salt = PasswordUtils.generateSalt(50);
+            String hash = PasswordUtils.hashPassword(dto.password, salt);
+
+            Database.insertUser(dto.username, hash, salt, System.currentTimeMillis());
+            User newUser = Database.selectUserByUsername(dto.username);
+
+            this.currentUser = newUser;
+            synchronized (clients) {
+                clients.add(this);
+            }
+            Database.insertUserLog(newUser.getId(), "REGISTERED", System.currentTimeMillis(), socket.getInetAddress().getHostAddress());
+
+            sendPacket(PacketType.REGISTER_RESPONSE, newUser);
         }
-    }
 
-    public static void handleRegister(Socket socket, ObjectOutputStream out,
-                                      ObjectInputStream in){
-        try{
-            System.out.println("CLIENT TRYING TO REGISTER "+socket.getInetAddress());
+        private void handleGetChats() throws IOException {
+            if (currentUser == null) return;
+            List<GroupChat> chats = Database.selectGroupChatsByUserId(currentUser.getId());
+            sendPacket(PacketType.GET_CHATS_RESPONSE, chats);
+        }
 
-            while (true) {
-                String response = "Username is already in use";
-                String newCredentials = (String) in.readObject();
+        private void handleGetUsersForAdd() throws IOException {
+            List<String> rawUsers = Database.selectUsersAddConversation();
+            List<String> filtered = new ArrayList<>();
 
-                String newUser = newCredentials.split(",")[0];
-                String newPassword = newCredentials.split(",")[1];
-
-                //check username
-                User userData = Database.selectUserByUsername(newUser);
-
-                if (userData != null) {
-                    out.writeObject(response);
-                    out.flush();
-
-                    return;
+            for (String u : rawUsers) {
+                int uid = Integer.parseInt(u.split(",")[0]);
+                if (uid != currentUser.getId() && uid != -1) {
+                    filtered.add(u);
                 }
-                else{
-                    String newSalt = PasswordUtils.generateSalt(50);
-                    String newHashedPassword = PasswordUtils.hashPassword(newPassword, newSalt);
-                    Database.insertUser(newUser, newHashedPassword, newSalt, System.currentTimeMillis());
+            }
+            sendPacket(PacketType.GET_USERS_RESPONSE, filtered);
+        }
 
-                    userData = Database.selectUserByUsername(newUser);
+        private void handleCreateChat(NetworkPacket packet) throws IOException {
+            ChatDtos.CreateGroupDto dto = gson.fromJson(packet.getPayload(), ChatDtos.CreateGroupDto.class);
 
-                    out.writeObject(userData);
-                    out.flush();
+            List<GroupMember> myGroups = Database.selectGroupMembersByUserId(currentUser.getId());
+            List<GroupMember> otherGroups = Database.selectGroupMembersByUserId(dto.targetUserId);
 
-                    ClientHandler handler = new ClientHandler(userData, out, in, socket, userData.getId());
-                    synchronized (clients) {
-                        clients.add(handler);
-                    }
+            boolean exists = myGroups.stream()
+                    .anyMatch(mg -> otherGroups.stream().anyMatch(og -> og.getGroupId() == mg.getGroupId()));
 
-                    boolean ok = Database.insertUserLog(handler.id, "REGISTERED", System.currentTimeMillis(),
-                            handler.socket.getInetAddress().getHostAddress());
+            if (exists) {
+                sendPacket(PacketType.CREATE_CHAT_RESPONSE, "GROUP_EXISTS");
+            } else {
+                Database.insertGroupChat(dto.groupName);
+                GroupChat newChat = Database.selectGroupChatByName(dto.groupName);
 
-                    if(ok){
-                        System.out.println("LOG INSERTED ");
-                    }
-                    else{
-                        System.out.println("LOG FAILED ");
-                    }
+                if (newChat != null) {
+                    Database.insertGroupMember(newChat.getId(), currentUser.getId());
+                    Database.insertGroupMember(newChat.getId(), dto.targetUserId);
+                    sendPacket(PacketType.CREATE_CHAT_RESPONSE, newChat);
+                } else {
+                    sendPacket(PacketType.CREATE_CHAT_RESPONSE, "DB_ERROR");
+                }
+            }
+        }
 
-                    handleConversations(handler);
+        private void handleRenameChat(NetworkPacket packet) throws IOException {
+            ChatDtos.RenameGroupDto dto = gson.fromJson(packet.getPayload(), ChatDtos.RenameGroupDto.class);
+            Database.updateGroupChatName(dto.chatId, dto.newName);
+            sendPacket(PacketType.RENAME_CHAT_RESPONSE, "OK");
+        }
+
+        private void handleDeleteChat(NetworkPacket packet) throws IOException {
+            int chatId = gson.fromJson(packet.getPayload(), Integer.class);
+            Database.deleteGroupChatTransactional(chatId);
+            sendPacket(PacketType.DELETE_CHAT_RESPONSE, "OK");
+        }
+
+        private void handleEnterChat(NetworkPacket packet) throws IOException {
+            int chatId = gson.fromJson(packet.getPayload(), Integer.class);
+
+            List<GroupMember> members = Database.selectGroupMembersByChatId(chatId);
+            boolean isMember = members.stream().anyMatch(m -> m.getUserId() == currentUser.getId());
+
+            if (!isMember) {
+                sendPacket(PacketType.ENTER_CHAT_RESPONSE, "ACCESS_DENIED");
+                return;
+            }
+
+            this.currentChatId = chatId;
+            sendPacket(PacketType.ENTER_CHAT_RESPONSE, "OK");
+
+            List<Message> history = Database.selectMessagesByGroup(chatId);
+            NetworkPacket historyPacket = new NetworkPacket(PacketType.GET_MESSAGES_RESPONSE, currentUser.getId(), history);
+            sendDirectPacket(historyPacket);
+        }
+
+        private void handleSendMessage(NetworkPacket packet) throws IOException {
+            Message receivedMsg = gson.fromJson(packet.getPayload(), Message.class);
+
+            if (currentChatId == -1) return;
+
+            long timestamp = System.currentTimeMillis();
+
+            int msgId = Database.insertMessageReturningId(
+                    receivedMsg.getContent(),
+                    timestamp,
+                    currentUser.getId(),
+                    currentChatId
+            );
+
+            Message fullMsg = new Message(msgId, receivedMsg.getContent(), timestamp, currentUser.getId(), currentChatId);
+
+            broadcastToPartner(currentChatId, PacketType.RECEIVE_MESSAGE, fullMsg);
+
+            NetworkPacket selfPacket = new NetworkPacket(PacketType.RECEIVE_MESSAGE, currentUser.getId(), fullMsg);
+            sendDirectPacket(selfPacket);
+        }
+
+        private void handleEditMessage(NetworkPacket packet) throws IOException {
+            ChatDtos.EditMessageDto dto = gson.fromJson(packet.getPayload(), ChatDtos.EditMessageDto.class);
+
+            if (Database.updateMessageById(dto.messageId, dto.newContent)) {
+                if (currentChatId != -1) {
+                    broadcastToPartner(currentChatId, PacketType.EDIT_MESSAGE_BROADCAST, dto);
+
+                    NetworkPacket selfPacket = new NetworkPacket(PacketType.EDIT_MESSAGE_BROADCAST, currentUser.getId(), dto);
+                    sendDirectPacket(selfPacket);
+                }
+            }
+        }
+
+        private void handleDeleteMessage(NetworkPacket packet) throws IOException {
+            int msgId = gson.fromJson(packet.getPayload(), Integer.class);
+
+            if (Database.deleteMessageById(msgId)) {
+                if (currentChatId != -1) {
+                    broadcastToPartner(currentChatId, PacketType.DELETE_MESSAGE_BROADCAST, msgId);
+
+                    NetworkPacket selfPacket = new NetworkPacket(PacketType.DELETE_MESSAGE_BROADCAST, currentUser.getId(), msgId);
+                    sendDirectPacket(selfPacket);
+                }
+            }
+        }
+
+        private void sendPacket(PacketType type, Object payload) throws IOException {
+            int myId = (currentUser != null) ? currentUser.getId() : 0;
+            NetworkPacket p = new NetworkPacket(type, myId, payload);
+            sendDirectPacket(p);
+        }
+
+        private void sendDirectPacket(NetworkPacket p) throws IOException {
+            out.writeObject(p.toJson());
+            out.flush();
+        }
+
+        private void broadcastToPartner(int chatId, PacketType type, Object payload) {
+            List<GroupMember> members = Database.selectGroupMembersByChatId(chatId);
+
+            int partnerId = -1;
+            for (GroupMember m : members) {
+                if (m.getUserId() != currentUser.getId()) {
+                    partnerId = m.getUserId();
                     break;
                 }
             }
-        } catch (IOException e) {
-            //throw new RuntimeException(e);
-            System.out.println("IO EXCEPTION HANDLE REGISTER ERROR ");
-        } catch (ClassNotFoundException e) {
-            //throw new RuntimeException(e);
-            System.out.println("CLASS NOT FOUND HANDLE REGISTER ERROR ");
+
+            if (partnerId != -1) {
+                synchronized (clients) {
+                    for (ClientHandler client : clients) {
+                        if (client.currentUser != null && client.currentUser.getId() == partnerId) {
+                            try {
+                                NetworkPacket p = new NetworkPacket(type, currentUser.getId(), payload);
+                                client.sendDirectPacket(p);
+                            } catch (IOException e) {
+                                System.out.println("Eroare trimitere catre partner.");
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void disconnect() {
+            isRunning = false;
+            synchronized (clients) {
+                clients.remove(this);
+            }
+            try { socket.close(); } catch (IOException e) {}
+            System.out.println("Client deconectat.");
         }
     }
-
-    static class ClientHandler{
-        User user;
-        ObjectOutputStream out;
-        ObjectInputStream in;
-        Socket socket;
-        int id;
-
-        public ClientHandler(User user, ObjectOutputStream out, ObjectInputStream in, Socket socket, int id) {
-            this.user = user;
-            this.out = out;
-            this.in = in;
-            this.socket = socket;
-            this.id = id;
-        }
-    }
-    static final List<ClientHandler> clients = new ArrayList<>();
 }
-
